@@ -1,0 +1,18 @@
+# Secrets – never commit
+.env
+
+# Cached API token and card lists (regenerated automatically)
+.tcg_token.json
+.tcg_cache/
+
+# Downloaded price data
+*_prices_*.csv
+
+# Python / Jupyter clutter
+__pycache__/
+.ipynb_checkpoints/
+
+# OS / editor clutter
+.DS_Store
+Thumbs.db
+.vscode/

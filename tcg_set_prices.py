@@ -1,63 +1,236 @@
 """
-Download TCGplayer market prices for every card in a list of Pokémon sets
-(default: every Wizards of the Coast-era set, Base Set through Skyridge,
-plus WoTC promos) and save them all to one CSV, grouped by set and edition.
+Download TCGplayer market prices for every card in the Pokémon sets of the
+generations you choose (default: Generations 1–10 – every main set from
+Base Set through the Mega Evolution series, plus promos and special sets) and save them all to one CSV, sorted by generation, set,
+edition and card number.
 
 Uses only the Python standard library – no pip installs needed.
 
-Setup: paste your keys below, or set the environment variables
-TCG_PUBLIC_KEY and TCG_PRIVATE_KEY (those take priority if present).
+Setup: put your keys in a file named .env in the same folder as this script:
+    publicKey = your-public-key
+    privateKey = your-private-key
+(Environment variables TCG_PUBLIC_KEY and TCG_PRIVATE_KEY take priority if set.)
 """
 
 import csv
+import difflib
 import json
 import os
+import re
 import sys
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 # ---- Settings -------------------------------------------------------------
 
-PUBLIC_KEY = os.environ.get("TCG_PUBLIC_KEY", "YOUR_PUBLIC_KEY")
-PRIVATE_KEY = os.environ.get("TCG_PRIVATE_KEY", "YOUR_PRIVATE_KEY")
+# Which generations to download. E.g. [1, 2] for WotC only, [3, 4] for EX through HGSS.
+GENERATIONS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
 
-# Exact TCGplayer set names to include, in release order (the CSV follows this order).
-# On TCGplayer, Base Set 1st Edition cards are listed under "Base Set (Shadowless)";
-# the other sets keep 1st Edition and Unlimited together in one listing.
-SET_NAMES = [
-    # Generation 1 (Kanto)
-    "Base Set",
-    "Base Set (Shadowless)",
-    "Jungle",
-    "Fossil",
-    "Base Set 2",
-    "Team Rocket",
-    "Gym Heroes",
-    "Gym Challenge",
-    # Generation 2 (Johto)
-    "Neo Genesis",
-    "Neo Discovery",
-    "Southern Islands",
-    "Neo Revelation",
-    "Neo Destiny",
-    "Legendary Collection",
-    # e-Card series (Gen 1 and 2 Pokémon)
-    "Expedition Base Set",
-    "Aquapolis",
-    "Skyridge",
-    # Promos released across the whole era
-    "WoTC Promo",
-]
-OUTPUT_PREFIX = "gen1_gen2"    # CSV will be named e.g. gen1_gen2_prices_2026-10-18.csv
+# Sets in each generation, in release order (the CSV follows this order).
+# Names are matched loosely: case, punctuation, "&" vs "and", and a series prefix
+# or set code like "EX", "XY - " or "SWSH09: " (e.g. "SWSH09: Brilliant Stars" vs
+# "Brilliant Stars") don't matter. If a name doesn't match, the script prints the closest TCGplayer names.
+# On TCGplayer, Base Set 1st Edition cards are listed under "Base Set (Shadowless)".
+SETS = {
+    1: [  # Kanto – Wizards of the Coast, 1999–2000
+        "Base Set",
+        "Base Set (Shadowless)",
+        "Jungle",
+        "Fossil",
+        "Base Set 2",
+        "Team Rocket",
+        "Gym Heroes",
+        "Gym Challenge",
+    ],
+    2: [  # Johto – Wizards of the Coast, 2000–2003
+        "Neo Genesis",
+        "Neo Discovery",
+        "Southern Islands",
+        "Neo Revelation",
+        "Neo Destiny",
+        "Legendary Collection",
+        "Expedition",
+        "Aquapolis",
+        "Skyridge",
+        "WoTC Promo",
+    ],
+    3: [  # Hoenn – EX series, 2003–2007
+        "Ruby and Sapphire",
+        "Sandstorm",
+        "Dragon",
+        "Team Magma vs Team Aqua",
+        "Hidden Legends",
+        "FireRed & LeafGreen",
+        "Team Rocket Returns",
+        "Deoxys",
+        "Emerald",
+        "Unseen Forces",
+        "Delta Species",
+        "Legend Maker",
+        "Holon Phantoms",
+        "Crystal Guardians",
+        "Dragon Frontiers",
+        "Power Keepers",
+        "Nintendo Promos",
+        "POP Series 1",
+        "POP Series 2",
+        "POP Series 3",
+        "POP Series 4",
+        "POP Series 5",
+    ],
+    4: [  # Sinnoh – Diamond & Pearl, Platinum and HeartGold SoulSilver, 2007–2011
+        "Diamond and Pearl",
+        "Mysterious Treasures",
+        "Secret Wonders",
+        "Great Encounters",
+        "Majestic Dawn",
+        "Legends Awakened",
+        "Stormfront",
+        "Platinum",
+        "Rising Rivals",
+        "Supreme Victors",
+        "Arceus",
+        "HeartGold SoulSilver",
+        "Unleashed",
+        "Undaunted",
+        "Triumphant",
+        "Call of Legends",
+        "Diamond and Pearl Promos",
+        "HGSS Promos",
+        "POP Series 6",
+        "POP Series 7",
+        "POP Series 8",
+        "POP Series 9",
+    ],
+    5: [  # Unova – Black & White series, 2011–2013
+        "Black and White",
+        "Emerging Powers",
+        "Noble Victories",
+        "Next Destinies",
+        "Dark Explorers",
+        "Dragons Exalted",
+        "Dragon Vault",
+        "Boundaries Crossed",
+        "Plasma Storm",
+        "Plasma Freeze",
+        "Plasma Blast",
+        "Legendary Treasures",
+        "Legendary Treasures: Radiant Collection",
+        "Black and White Promos",
+    ],
+    6: [  # Kalos – XY series, 2013–2016
+        "Kalos Starter Set",
+        "XY Base Set",
+        "Flashfire",
+        "Furious Fists",
+        "Phantom Forces",
+        "Primal Clash",
+        "Double Crisis",
+        "Roaring Skies",
+        "Ancient Origins",
+        "BREAKthrough",
+        "BREAKpoint",
+        "Generations",
+        "Generations: Radiant Collection",
+        "Fates Collide",
+        "Steam Siege",
+        "Evolutions",
+        "XY Promos",
+    ],
+    7: [  # Alola – Sun & Moon series, 2017–2019
+        "SM Base Set",
+        "Guardians Rising",
+        "Burning Shadows",
+        "Shining Legends",
+        "Crimson Invasion",
+        "Ultra Prism",
+        "Forbidden Light",
+        "Celestial Storm",
+        "Dragon Majesty",
+        "Lost Thunder",
+        "Team Up",
+        "Detective Pikachu",
+        "Unbroken Bonds",
+        "Unified Minds",
+        "Hidden Fates",
+        "Hidden Fates: Shiny Vault",
+        "Cosmic Eclipse",
+        "SM Promos",
+    ],
+    8: [  # Galar – Sword & Shield series, 2020–2023
+        "Sword & Shield Base Set",
+        "Rebel Clash",
+        "Darkness Ablaze",
+        "Champion's Path",
+        "Vivid Voltage",
+        "Shining Fates",
+        "Shining Fates: Shiny Vault",
+        "Battle Styles",
+        "Chilling Reign",
+        "Evolving Skies",
+        "Celebrations",
+        "Celebrations: Classic Collection",
+        "Fusion Strike",
+        "Brilliant Stars",
+        "Brilliant Stars Trainer Gallery",
+        "Astral Radiance",
+        "Astral Radiance Trainer Gallery",
+        "Pokémon GO",
+        "Lost Origin",
+        "Lost Origin Trainer Gallery",
+        "Silver Tempest",
+        "Silver Tempest Trainer Gallery",
+        "Crown Zenith",
+        "Crown Zenith: Galarian Gallery",
+        "Sword & Shield Promo Cards",
+    ],
+    9: [  # Paldea – Scarlet & Violet series, 2023–2025
+        "Scarlet & Violet Base Set",
+        "Paldea Evolved",
+        "Obsidian Flames",
+        "Scarlet & Violet 151",
+        "Paradox Rift",
+        "Paldean Fates",
+        "Temporal Forces",
+        "Twilight Masquerade",
+        "Shrouded Fable",
+        "Stellar Crown",
+        "Surging Sparks",
+        "Prismatic Evolutions",
+        "Journey Together",
+        "Destined Rivals",
+        "Black Bolt",
+        "White Flare",
+        "Scarlet & Violet Promo Cards",
+    ],
+    # Treated as "Gen 10" for now. Strictly, the Mega Evolution series ties in with
+    # Pokémon Legends: Z-A (a Gen 9 game); the real Gen 10 (Winds and Waves) has no TCG sets yet.
+    10: [  # Mega Evolution series, 2025–
+        "Mega Evolution",
+        "Phantasmal Flames",
+        "Ascended Heroes",
+        "Perfect Order",
+        "Chaos Rising",
+        "Pitch Black",
+        "30th Celebration",
+        "Delta Reign",  # releases Nov 6, 2026 – skipped with a warning until TCGplayer lists it
+        "Mega Evolution Promo",
+    ],
+}
+
+# CSV will be named e.g. gen1-10_prices_2026-10-26.csv
+OUTPUT_PREFIX = (f"gen{GENERATIONS[0]}-{GENERATIONS[-1]}" if len(GENERATIONS) > 1
+                 else f"gen{GENERATIONS[0]}")
 REQUEST_DELAY = 0.2            # seconds to pause between API calls (per worker)
 MAX_WORKERS = 4                # sets fetched in parallel
 REFRESH_CATALOG = False        # True = re-download card lists instead of using the local cache
-POKEMON_CATEGORY_ID = 3        # TCGplayer category ID for Pokémon
+POKEMON_CATEGORY_ID = 3        # TCGplayer category ID for Pokémon (English)
 
 API = "https://api.tcgplayer.com"
 VERSION = "v1.39.0"
@@ -66,12 +239,35 @@ try:
     BASE_DIR = Path(__file__).resolve().parent
 except NameError:
     BASE_DIR = Path.cwd()
+CONFIG_FILE = BASE_DIR / ".env"
 TOKEN_CACHE = BASE_DIR / ".tcg_token.json"
-# Card lists for vintage sets never change, so they're saved here after the first run
-# and only prices are downloaded on later runs. Delete the folder to start fresh.
+# Card lists are saved here after the first run so later runs mostly download prices.
+# Older sets are kept for good; recent and promo sets are refreshed (see below).
+# Delete the folder to start fresh.
 CACHE_DIR = BASE_DIR / ".tcg_cache"
-GROUPS_MAX_AGE_DAYS = 30
+GROUPS_MAX_AGE_DAYS = 7         # how often to re-download the list of sets
+RECENT_SET_YEARS = 2            # card lists for sets newer than this (and promo sets)…
+RECENT_SET_REFRESH_DAYS = 7     # …are re-downloaded this often, since cards still get added
+MAX_RETRIES = 4                 # retries for rate limits (429) and server errors
 PAGE_SIZE = 100                # API maximum per request
+
+
+def load_config(path):
+    """Read simple 'key = value' lines; blank lines and # comments are ignored."""
+    config = {}
+    if path.exists():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            config[key.strip()] = value.strip().strip('"').strip("'")
+    return config
+
+
+CONFIG = load_config(CONFIG_FILE)
+PUBLIC_KEY = os.environ.get("TCG_PUBLIC_KEY") or CONFIG.get("publicKey", "")
+PRIVATE_KEY = os.environ.get("TCG_PRIVATE_KEY") or CONFIG.get("privateKey", "")
 
 # ---- Auth -----------------------------------------------------------------
 
@@ -86,8 +282,8 @@ def get_token():
         except (ValueError, KeyError):
             pass  # corrupt cache – just fetch a new token
 
-    if "YOUR_" in PUBLIC_KEY or "YOUR_" in PRIVATE_KEY:
-        sys.exit("Set PUBLIC_KEY and PRIVATE_KEY at the top of the script first.")
+    if not PUBLIC_KEY or not PRIVATE_KEY or "YOUR_" in PUBLIC_KEY + PRIVATE_KEY:
+        sys.exit(f"Add your publicKey and privateKey to {CONFIG_FILE} first.")
 
     body = urllib.parse.urlencode({
         "grant_type": "client_credentials",
@@ -125,19 +321,29 @@ def api_get(token, path, params=None):
         "Accept": "application/json",
         "User-Agent": "tcg-set-prices-script",
     })
-    time.sleep(REQUEST_DELAY)
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            return json.load(resp)
-    except urllib.error.HTTPError as e:
-        text = e.read().decode(errors="replace")
-        # TCGplayer returns 404 with a JSON body when a query has no results
-        if e.code == 404:
-            try:
-                return json.loads(text)
-            except ValueError:
-                pass
-        sys.exit(f"Request failed ({e.code}) for {url}:\n{text}")
+    for attempt in range(MAX_RETRIES + 1):
+        time.sleep(REQUEST_DELAY)
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return json.load(resp)
+        except urllib.error.HTTPError as e:
+            text = e.read().decode(errors="replace")
+            # TCGplayer returns 404 with a JSON body when a query has no results
+            if e.code == 404:
+                try:
+                    return json.loads(text)
+                except ValueError:
+                    pass
+            # Rate limited or server hiccup – wait and try again (2, 4, 8, 16 s)
+            if (e.code == 429 or e.code >= 500) and attempt < MAX_RETRIES:
+                time.sleep(2 ** (attempt + 1))
+                continue
+            sys.exit(f"Request failed ({e.code}) for {url}:\n{text}")
+        except (urllib.error.URLError, TimeoutError) as e:
+            if attempt < MAX_RETRIES:
+                time.sleep(2 ** (attempt + 1))
+                continue
+            sys.exit(f"Request failed for {url}: {e}")
 
 
 def api_get_all(token, path, params=None):
@@ -155,7 +361,22 @@ def api_get_all(token, path, params=None):
             return results
 
 
-# ---- Main steps -----------------------------------------------------------
+# ---- Set lookup -----------------------------------------------------------
+
+
+def name_key(name):
+    """Loose match key: 'EX Ruby & Sapphire' and 'Ruby and Sapphire' -> 'rubysapphire'."""
+    name = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode()  # é -> e
+    words = re.findall(r"[a-z0-9]+", name.lower().replace("&", " and "))
+    words = [w for w in words if w != "and"]
+    if len(words) > 1 and words[0] == "ex":
+        words = words[1:]
+    return "".join(words)
+
+
+def set_family(set_name):
+    """'Base Set (Shadowless)' sorts with 'Base Set'; other sets stand alone."""
+    return re.sub(r"\(\s*shadowless\s*\)", "", set_name, flags=re.I).strip()
 
 
 def load_groups(token, force=False):
@@ -170,33 +391,107 @@ def load_groups(token, force=False):
     return groups
 
 
-def find_groups(token, set_names):
-    """Look up each set name; warn and skip any that don't match exactly."""
+# Series prefixes TCGplayer may put in front of a set name without a separator
+SERIES_PREFIXES = ["", "bw", "xy", "sm"]
+# Set codes TCGplayer puts in front of newer set names, e.g. "XY - ", "SWSH09: ", "SV: "
+SET_CODE = re.compile(r"^\s*(?:ex|bw|xy|sm|swsh|sv|me)\s*\d*\s*[:\-–]\s*", re.I)
+
+
+def build_index(groups):
+    """Two lookup tables: full TCGplayer names, and names with the set code removed."""
+    full = {name_key(g["name"]): g for g in groups}
+    short = {}
+    for g in groups:
+        stripped = SET_CODE.sub("", g["name"])
+        if stripped != g["name"]:
+            short.setdefault(name_key(stripped), g)
+    return full, short
+
+
+def lookup(index, name):
+    """Find a group by loose name: full names first, then with a series prefix or set code
+    removed, also allowing a plural/singular difference."""
+    full, short = index
+    key = name_key(name)
+    variants = [key, key + "s"] + ([key[:-1]] if key.endswith("s") else [])
+    for prefix in SERIES_PREFIXES:
+        for v in variants:
+            if prefix + v in full:
+                return full[prefix + v]
+    for v in variants:
+        if v in short:
+            return short[v]
+    return None
+
+
+def find_groups(token):
+    """Match the configured set names to TCGplayer sets; warn about any that don't match."""
+    wanted = [(gen, name) for gen in GENERATIONS for name in SETS.get(gen, [])]
+    if not wanted:
+        sys.exit("No sets selected. Check GENERATIONS and SETS at the top of the script.")
+
     groups = load_groups(token, force=REFRESH_CATALOG)
-    by_name = {g["name"].strip().lower(): g for g in groups}
-    if any(n.strip().lower() not in by_name for n in set_names) and not REFRESH_CATALOG:
+    index = build_index(groups)
+    if not REFRESH_CATALOG and any(lookup(index, n) is None for _, n in wanted):
         groups = load_groups(token, force=True)  # cached list may be stale – refresh once
-        by_name = {g["name"].strip().lower(): g for g in groups}
-    found = []
-    for name in set_names:
-        g = by_name.get(name.strip().lower())
-        if g:
-            found.append((g["groupId"], g["name"]))
+        index = build_index(groups)
+
+    found, seen, family_rank = [], set(), {}
+    for order, (gen, name) in enumerate(wanted):
+        g = lookup(index, name)
+        if g is None:
+            names = {name_key(x["name"]): x["name"] for x in groups}
+            names.update({name_key(SET_CODE.sub("", x["name"])): x["name"] for x in groups})
+            close = difflib.get_close_matches(name_key(name), list(names), n=5, cutoff=0.6)
+            msg = f'WARNING: no set named "{name}" found – skipping.'
+            if close:
+                msg += " Closest TCGplayer names:\n  " + "\n  ".join(names[c] for c in close)
+            print(msg)
             continue
-        close = sorted(x["name"] for x in groups if name.lower() in x["name"].lower())
-        msg = f'WARNING: no set named "{name}" found – skipping.'
-        if close:
-            msg += " Similar names:\n  " + "\n  ".join(close)
-        print(msg)
+        if g["groupId"] in seen:
+            continue
+        seen.add(g["groupId"])
+        rank = family_rank.setdefault(name_key(set_family(g["name"])), order)
+        found.append({"groupId": g["groupId"], "name": g["name"], "generation": gen,
+                      "rank": rank, "group": g})
+
     if not found:
-        sys.exit("None of the set names matched. Check SET_NAMES at the top of the script.")
+        sys.exit("None of the set names matched. Check SETS at the top of the script.")
     return found
 
 
-def get_products(token, group_id):
-    """Return a set's card list, from the local cache when available."""
+# ---- Download -------------------------------------------------------------
+
+
+def parse_time(value):
+    """TCGplayer timestamps like '2023-09-14T15:30:29.917' -> Unix time (UTC), or None."""
+    try:
+        return datetime.fromisoformat(str(value)[:19]).replace(tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        return None
+
+
+def cache_is_fresh(cache, group):
+    """Old sets: a cached card list is kept for good. Recent and promo sets: re-downloaded
+    when TCGplayer marks the set as modified, or every RECENT_SET_REFRESH_DAYS days."""
+    if REFRESH_CATALOG or not cache.exists():
+        return False
+    cached_at = cache.stat().st_mtime
+    modified = parse_time(group.get("modifiedOn"))
+    if modified and modified > cached_at:
+        return False
+    published = parse_time(group.get("publishedOn"))
+    recent = published is None or time.time() - published < RECENT_SET_YEARS * 365 * 86400
+    if recent or "promo" in group["name"].lower():
+        return time.time() - cached_at < RECENT_SET_REFRESH_DAYS * 86400
+    return True
+
+
+def get_products(token, group):
+    """Return a set's card list, from the local cache when it's still fresh."""
+    group_id = group["groupId"]
     cache = CACHE_DIR / f"products_{group_id}.json"
-    if cache.exists() and not REFRESH_CATALOG:
+    if cache_is_fresh(cache, group):
         return json.loads(cache.read_text())
     products = api_get_all(token, "catalog/products", {
         "groupId": group_id,
@@ -213,6 +508,10 @@ def get_prices(token, group_id):
     return data.get("results") or []
 
 
+def fetch_set(token, group):
+    return get_products(token, group), get_prices(token, group["groupId"])
+
+
 def extended(product, field):
     for item in product.get("extendedData") or []:
         if item.get("name") == field:
@@ -220,59 +519,51 @@ def extended(product, field):
     return ""
 
 
-# Order editions appear in the CSV (anything else goes after these)
-EDITION_ORDER = ["1st Edition", "Shadowless", "Unlimited"]
+# Order editions appear within a set (anything else goes after these)
+EDITION_ORDER = ["1st Edition", "Shadowless", "Unlimited", ""]
 
 
-def edition_of(set_name, printing):
-    """Classify a row as 1st Edition, Shadowless, or Unlimited."""
+def edition_of(set_name, printing, generation):
+    """1st Edition / Shadowless / Unlimited for WotC sets; blank for later sets (no editions)."""
     if "1st edition" in printing.lower():
         return "1st Edition"
     if "shadowless" in set_name.lower():
         return "Shadowless"
-    return "Unlimited"
+    return "Unlimited" if generation <= 2 else ""
 
 
-def set_family(set_name):
-    """'Base Set (Shadowless)' belongs with 'Base Set'; other sets stand alone."""
-    return set_name.replace("(Shadowless)", "").strip()
-
-
-def set_rank(set_name):
-    """Position of the set's family in SET_NAMES (release order)."""
-    family = set_family(set_name).lower()
-    for i, name in enumerate(SET_NAMES):
-        if set_family(name).lower() == family:
-            return i
-    return len(SET_NAMES)
+def number_key(number):
+    """'4/102' -> ('', 4); 'XY01' -> ('XY', 1); 'RC5/RC32' -> ('RC', 5). Plain numbers sort first."""
+    m = re.match(r"\s*([A-Za-z]*)\s*0*(\d+)", str(number))
+    if not m:
+        return ("~", 10**6)  # no number at all – sort last
+    return (m.group(1).upper(), int(m.group(2)))
 
 
 def card_sort_key(row):
-    """Group by set, then edition, then collector number ('4/102' -> 4); unnumbered items last."""
+    """Sort by set (release order), edition, then collector number."""
     ed = row["edition"]
     ed_rank = EDITION_ORDER.index(ed) if ed in EDITION_ORDER else len(EDITION_ORDER)
-    num = str(row["number"]).split("/")[0]
-    num_key = int(num) if num.isdigit() else 10**6
-    return (set_rank(row["set"]), ed_rank, num_key, row["name"], row["printing"])
+    return (row["_rank"], ed_rank, number_key(row["number"]), row["name"], row["printing"])
 
 
-def fetch_set(token, group_id):
-    return get_products(token, group_id), get_prices(token, group_id)
+# ---- Main -----------------------------------------------------------------
 
 
 def main():
     started = time.time()
     token = get_token()
-    groups = find_groups(token, SET_NAMES)
+    groups = find_groups(token)
+    print(f"Downloading {len(groups)} sets...")
 
-    # Fetch several sets at once; results come back in SET_NAMES order
+    # Fetch several sets at once; results come back in the same order as `groups`
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
-        fetched = list(pool.map(lambda g: fetch_set(token, g[0]), groups))
+        fetched = list(pool.map(lambda g: fetch_set(token, g["group"]), groups))
 
     rows = []
-    for (group_id, group_name), (product_list, prices) in zip(groups, fetched):
+    for g, (product_list, prices) in zip(groups, fetched):
         products = {p["productId"]: p for p in product_list}
-        print(f"{group_name} (groupId {group_id}): {len(products)} cards")
+        print(f"  Gen {g['generation']} – {g['name']}: {len(products)} cards")
 
         for pr in prices:
             p = products.get(pr["productId"])
@@ -280,8 +571,10 @@ def main():
                 continue  # sealed product or other non-card item
             printing = pr.get("subTypeName") or ""
             rows.append({
-                "edition": edition_of(group_name, printing),
-                "set": group_name,
+                "_rank": g["rank"],
+                "generation": g["generation"],
+                "set": g["name"],
+                "edition": edition_of(g["name"], printing, g["generation"]),
                 "productId": p["productId"],
                 "name": p["name"],
                 "number": extended(p, "Number"),
@@ -295,10 +588,12 @@ def main():
                 "url": p.get("url", ""),
             })
     rows.sort(key=card_sort_key)
+    for r in rows:
+        del r["_rank"]
 
     out_path = BASE_DIR / f"{OUTPUT_PREFIX}_prices_{date.today()}.csv"
     with out_path.open("w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()) if rows else ["edition"])
+        writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()) if rows else ["generation"])
         writer.writeheader()
         writer.writerows(rows)
 

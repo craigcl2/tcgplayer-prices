@@ -5,8 +5,9 @@
 .tcg_token.json
 .tcg_cache/
 
-# Downloaded price data
+# Downloaded price data and run log
 *_prices_*.csv
+run_log.txt
 
 # Python / Jupyter clutter
 __pycache__/

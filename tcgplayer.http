@@ -1,0 +1,33 @@
+### TCGplayer API test queries
+### Requires the "REST Client" extension (Huachao Mao) in VS Code.
+### Click "Send Request" above any request to run it.
+### Run the "auth" request first – the others reuse its token automatically.
+### Keys are read from the .env file in the same folder.
+
+@publicKey = {{$dotenv publicKey}}
+@privateKey = {{$dotenv privateKey}}
+@baseUrl = https://api.tcgplayer.com/v1.39.0
+@token = {{auth.response.body.$.access_token}}
+
+
+### 1. Get bearer token (good for about two weeks)
+# @name auth
+POST https://api.tcgplayer.com/token
+Content-Type: application/x-www-form-urlencoded
+
+grant_type=client_credentials&client_id={{publicKey}}&client_secret={{privateKey}}
+
+
+### 2. List game categories (Magic = 1, Pokémon = 3, etc.)
+GET {{baseUrl}}/catalog/categories?limit=100
+Authorization: bearer {{token}}
+
+
+### 3. Search products by name
+GET {{baseUrl}}/catalog/products?categoryId=3&productName=Charizard&limit=5
+Authorization: bearer {{token}}
+
+
+### 4. Market pricing for a product – replace PRODUCT_ID with one from step 3
+GET {{baseUrl}}/pricing/product/PRODUCT_ID
+Authorization: bearer {{token}}

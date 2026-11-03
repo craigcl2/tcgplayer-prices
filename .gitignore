@@ -9,6 +9,10 @@
 *_prices_*.csv
 run_log.txt
 
+# Collection outputs (personal data, regenerated every run)
+Collection Prices*.xlsx
+collection_matches.csv
+
 # Python / Jupyter clutter
 __pycache__/
 .ipynb_checkpoints/
@@ -17,3 +21,14 @@ __pycache__/
 .DS_Store
 Thumbs.db
 .vscode/
+
+# Checklist workbook (large, read-only input)
+*.xlsm
+Collection Prices*.xlsx
+collection_matches.csv
+
+backfill_log.txt
+
+# Excel lock files and Windows folder settings
+~$*
+desktop.ini

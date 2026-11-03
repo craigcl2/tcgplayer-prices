@@ -10,6 +10,14 @@ Setup: put your keys in a file named .env in the same folder as this script:
     publicKey = your-public-key
     privateKey = your-private-key
 (Environment variables TCG_PUBLIC_KEY and TCG_PRIVATE_KEY take priority if set.)
+
+Optional: to also load each run into PostgreSQL (see schema.sql and db_load.py),
+add your database connection string to .env:
+    databaseUrl = postgresql://user:password@host:5432/postgres
+and install the driver:  python -m pip install "psycopg[binary]"
+
+Optional: to price your own collection from your checklist workbook (see collection.py):
+    workbookPath = C:\\Users\\you\\Documents\\PokemonTCG_v11.2.xlsm
 """
 
 import csv
@@ -224,6 +232,31 @@ SETS = {
     ],
 }
 
+# Also download every other English Pokémon set TCGplayer lists – promos, deck and blister
+# exclusives, World Championship decks, McDonald's, trainer kits, Rumble, prize packs and so
+# on. Their generation is assigned from their TCGplayer release date (see GENERATION_STARTS);
+# sets with no usable date get generation 0. Set to False for only the sets listed above.
+INCLUDE_ALL_SETS = True
+# TCGplayer set names to leave out when INCLUDE_ALL_SETS is on (matched like SETS names)
+EXCLUDE_SETS = []
+# Sets whose cards span many generations – these get generation 0 ("mixed") instead of a
+# generation guessed from one release date
+MIXED_GENERATION_SETS = [
+    "Jumbo Cards", "World Championship Decks", "Deck Exclusives", "League & Championship Cards",
+    "Prize Pack Series Cards", "Alternate Art Promos", "Blister Exclusives", "Burger King Promos",
+    "Miscellaneous Cards & Products", "Professor Program Promos",
+]
+# Unlisted sets whose TCGplayer release date is missing (TCGplayer shows today's date for them)
+GENERATION_OVERRIDES = {
+    "EX Trainer Kit 1: Latias & Latios": 3, "EX Trainer Kit 2: Plusle & Minun": 3,
+    "Pikachu World Collection Promos": 4, "First Partner Pack": 8,
+}
+# First release date of each generation, used to place sets that aren't listed in SETS
+GENERATION_STARTS = {
+    1: "1999-01-09", 2: "2000-12-16", 3: "2003-06-18", 4: "2007-05-23", 5: "2011-04-25",
+    6: "2013-11-08", 7: "2017-02-03", 8: "2020-02-07", 9: "2023-03-31", 10: "2025-09-26",
+}
+
 # CSV will be named e.g. gen1-10_prices_2026-10-26.csv
 OUTPUT_PREFIX = (f"gen{GENERATIONS[0]}-{GENERATIONS[-1]}" if len(GENERATIONS) > 1
                  else f"gen{GENERATIONS[0]}")
@@ -268,6 +301,8 @@ def load_config(path):
 CONFIG = load_config(CONFIG_FILE)
 PUBLIC_KEY = os.environ.get("TCG_PUBLIC_KEY") or CONFIG.get("publicKey", "")
 PRIVATE_KEY = os.environ.get("TCG_PRIVATE_KEY") or CONFIG.get("privateKey", "")
+DATABASE_URL = os.environ.get("TCG_DATABASE_URL") or CONFIG.get("databaseUrl", "")
+WORKBOOK_PATH = os.environ.get("TCG_WORKBOOK_PATH") or CONFIG.get("workbookPath", "")
 
 # ---- Auth -----------------------------------------------------------------
 
@@ -424,17 +459,23 @@ def lookup(index, name):
     return None
 
 
-def find_groups(token):
-    """Match the configured set names to TCGplayer sets; warn about any that don't match."""
+def find_groups(token, groups=None):
+    """Match the configured set names to TCGplayer sets; warn about any that don't match.
+    Pass `groups` to work from an already-loaded set list (no API calls)."""
     wanted = [(gen, name) for gen in GENERATIONS for name in SETS.get(gen, [])]
     if not wanted:
         sys.exit("No sets selected. Check GENERATIONS and SETS at the top of the script.")
 
-    groups = load_groups(token, force=REFRESH_CATALOG)
-    index = build_index(groups)
-    if not REFRESH_CATALOG and any(lookup(index, n) is None for _, n in wanted):
-        groups = load_groups(token, force=True)  # cached list may be stale – refresh once
+    if groups is None:
+        groups = load_groups(token, force=REFRESH_CATALOG)
         index = build_index(groups)
+        if not REFRESH_CATALOG and any(lookup(index, n) is None for _, n in wanted):
+            groups = load_groups(token, force=True)  # cached list may be stale – refresh once
+    index = build_index(groups)
+    return _match_groups(groups, index, wanted)
+
+
+def _match_groups(groups, index, wanted):
 
     found, seen, family_rank = [], set(), {}
     for order, (gen, name) in enumerate(wanted):
@@ -453,11 +494,54 @@ def find_groups(token):
         seen.add(g["groupId"])
         rank = family_rank.setdefault(name_key(set_family(g["name"])), order)
         found.append({"groupId": g["groupId"], "name": g["name"], "generation": gen,
-                      "rank": rank, "group": g})
+                      "rank": rank, "group": g, "listed": True})
+
+    if INCLUDE_ALL_SETS:
+        excluded = {name_key(n) for n in EXCLUDE_SETS}
+        excluded |= {name_key(SET_CODE.sub("", n)) for n in EXCLUDE_SETS}
+        mixed = {name_key(n) for n in MIXED_GENERATION_SETS}
+        overrides = {name_key(n): gen for n, gen in GENERATION_OVERRIDES.items()}
+        extra = []
+        for g in groups:
+            if g["groupId"] in seen:
+                continue
+            if name_key(g["name"]) in excluded or name_key(SET_CODE.sub("", g["name"])) in excluded:
+                continue
+            if name_key(g["name"]) in overrides:
+                gen = overrides[name_key(g["name"])]
+            elif name_key(g["name"]) in mixed or name_key(SET_CODE.sub("", g["name"])) in mixed:
+                gen = 0
+            else:
+                gen = generation_by_date(g.get("publishedOn"))
+            if gen not in GENERATIONS and gen != 0:
+                continue
+            extra.append({"groupId": g["groupId"], "name": g["name"], "generation": gen,
+                          "rank": 0, "group": g, "listed": False})
+        # Unlisted sets sort after the listed ones in their generation, by release date
+        extra.sort(key=lambda x: (x["group"].get("publishedOn") or "9999", x["name"]))
+        for i, x in enumerate(extra):
+            x["rank"] = len(wanted) + i
+        found.extend(extra)
+        if extra:
+            print(f"Also including {len(extra)} other TCGplayer sets (generation assigned by "
+                  f"release date; {sum(x['generation'] == 0 for x in extra)} mixed or undated "
+                  f"sets are generation 0)")
 
     if not found:
         sys.exit("None of the set names matched. Check SETS at the top of the script.")
     return found
+
+
+def generation_by_date(published_on):
+    """Generation whose start date is the latest one on or before the set's release date."""
+    day = str(published_on or "")[:10]
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day) or day < GENERATION_STARTS[1]:
+        return 0
+    # TCGplayer fills a missing release date with the current date – treat those as unknown
+    recent = [str(date.fromordinal(date.today().toordinal() - d)) for d in range(4)]
+    if day in recent:
+        return 0
+    return max(gen for gen, start in GENERATION_STARTS.items() if start <= day)
 
 
 # ---- Download -------------------------------------------------------------
@@ -503,6 +587,18 @@ def get_products(token, group):
     return products
 
 
+def load_printings(token):
+    """TCGplayer's list of Pokémon printings (Normal, Holofoil, …), cached like the set list."""
+    cache = CACHE_DIR / "printings.json"
+    fresh = cache.exists() and time.time() - cache.stat().st_mtime < GROUPS_MAX_AGE_DAYS * 86400
+    if fresh and not REFRESH_CATALOG:
+        return json.loads(cache.read_text())
+    printings = api_get_all(token, f"catalog/categories/{POKEMON_CATEGORY_ID}/printings")
+    CACHE_DIR.mkdir(exist_ok=True)
+    cache.write_text(json.dumps(printings))
+    return printings
+
+
 def get_prices(token, group_id):
     data = api_get(token, f"pricing/group/{group_id}")
     return data.get("results") or []
@@ -529,7 +625,7 @@ def edition_of(set_name, printing, generation):
         return "1st Edition"
     if "shadowless" in set_name.lower():
         return "Shadowless"
-    return "Unlimited" if generation <= 2 else ""
+    return "Unlimited" if 1 <= generation <= 2 else ""
 
 
 def number_key(number):
@@ -544,7 +640,8 @@ def card_sort_key(row):
     """Sort by set (release order), edition, then collector number."""
     ed = row["edition"]
     ed_rank = EDITION_ORDER.index(ed) if ed in EDITION_ORDER else len(EDITION_ORDER)
-    return (row["_rank"], ed_rank, number_key(row["number"]), row["name"], row["printing"])
+    gen = row["generation"] or 99  # generation 0 (unknown) sorts last
+    return (gen, row["_rank"], ed_rank, number_key(row["number"]), row["name"], row["printing"])
 
 
 # ---- Main -----------------------------------------------------------------
@@ -600,6 +697,28 @@ def main():
     priced = sum(1 for r in rows if r["marketPrice"] is not None)
     print(f"Wrote {len(rows)} rows ({priced} with a market price) to {out_path.name} "
           f"in {time.time() - started:.0f} seconds")
+
+    if DATABASE_URL:
+        import db_load  # only needed when a database is configured
+        print("Loading into the database...")
+        db_started = time.time()
+        try:
+            sets_n, cards_n, prices_n = db_load.load(
+                DATABASE_URL, date.today(), groups, fetched, load_printings(token))
+        except Exception as e:
+            sys.exit(f"Database load failed (the CSV was still saved): {type(e).__name__}: {e}")
+        print(f"Loaded {sets_n} sets, {cards_n} cards and {prices_n} prices "
+              f"in {time.time() - db_started:.0f} seconds")
+
+    if WORKBOOK_PATH:
+        import collection  # prices your own cards from the checklist workbook
+        products = {g["groupId"]: prods for g, (prods, _) in zip(groups, fetched)}
+        price_rows = [pr for _, prices in fetched for pr in prices]
+        try:
+            collection.run(WORKBOOK_PATH, groups, products, price_rows, date.today(),
+                           DATABASE_URL or None)
+        except Exception as e:
+            sys.exit(f"Collection step failed (the prices were still saved): {type(e).__name__}: {e}")
 
 
 if __name__ == "__main__":

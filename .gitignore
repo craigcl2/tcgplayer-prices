@@ -32,3 +32,6 @@ backfill_log.txt
 # Excel lock files and Windows folder settings
 ~$*
 desktop.ini
+
+# All generated and input data (prices, checklist workbook, reports)
+data/

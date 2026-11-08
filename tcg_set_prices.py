@@ -264,6 +264,9 @@ REQUEST_DELAY = 0.2            # seconds to pause between API calls (per worker)
 MAX_WORKERS = 4                # sets fetched in parallel
 REFRESH_CATALOG = False        # True = re-download card lists instead of using the local cache
 POKEMON_CATEGORY_ID = 3        # TCGplayer category ID for Pokémon (English)
+INCLUDE_CONDITION_PRICES = True   # also download per-condition prices (Near Mint ... Damaged) per card
+SKU_CATALOG_MAX_PER_RUN = 3000    # new cards whose SKU list is fetched per daily run
+                                  # (python tcg_set_prices.py --sku-catalog does all missing cards at once)
 
 API = "https://api.tcgplayer.com"
 VERSION = "v1.39.0"
@@ -272,6 +275,9 @@ try:
     BASE_DIR = Path(__file__).resolve().parent
 except NameError:
     BASE_DIR = Path.cwd()
+# Generated files go under data/ (created automatically; the folder is git-ignored)
+PRICES_DIR = BASE_DIR / "data" / "prices"      # daily prices CSVs
+REPORTS_DIR = BASE_DIR / "data" / "reports"    # Collection Prices.xlsx and collection_matches.csv
 CONFIG_FILE = BASE_DIR / ".env"
 TOKEN_CACHE = BASE_DIR / ".tcg_token.json"
 # Card lists are saved here after the first run so later runs mostly download prices.
@@ -303,6 +309,7 @@ PUBLIC_KEY = os.environ.get("TCG_PUBLIC_KEY") or CONFIG.get("publicKey", "")
 PRIVATE_KEY = os.environ.get("TCG_PRIVATE_KEY") or CONFIG.get("privateKey", "")
 DATABASE_URL = os.environ.get("TCG_DATABASE_URL") or CONFIG.get("databaseUrl", "")
 WORKBOOK_PATH = os.environ.get("TCG_WORKBOOK_PATH") or CONFIG.get("workbookPath", "")
+DUPES_WORKBOOK_PATH = os.environ.get("TCG_DUPES_WORKBOOK_PATH") or CONFIG.get("dupesWorkbookPath", "")
 
 # ---- Auth -----------------------------------------------------------------
 
@@ -604,6 +611,53 @@ def get_prices(token, group_id):
     return data.get("results") or []
 
 
+def condition_step(token, groups, fetched, catalog_limit=SKU_CATALOG_MAX_PER_RUN):
+    """Condition prices for every card that has a price today. Writes <prefix>_conditions_<date>.csv
+    and loads the database. Problems here are reported but don't stop the rest of the run."""
+    import skus  # condition (SKU) prices
+    started = time.time()
+    api = lambda path: api_get(token, path)
+    info, priced = {}, set()
+    for g, (product_list, prices) in zip(groups, fetched):
+        priced |= {pr["productId"] for pr in prices}
+        for p in product_list:
+            info[p["productId"]] = (g["name"], p["name"], extended(p, "Number"))
+    info = {pid: v for pid, v in info.items() if pid in priced}
+
+    catalog, got, left = skus.update_catalog(api, CACHE_DIR, list(info), limit=catalog_limit,
+                                             workers=MAX_WORKERS)
+    sku_ids = [s[0] for pid in info for s in catalog.get(str(pid), [])]
+    print(f"Condition prices: {len(sku_ids)} SKUs for {len(info)} cards"
+          + (f" ({left} cards still waiting for their SKU list)" if left else ""))
+    prices, failed = skus.fetch_prices(api, sku_ids, workers=MAX_WORKERS)
+    if failed:
+        print(f"  Warning: {failed} SKU price batches failed – today's condition prices are incomplete")
+    rows = skus.build_rows(info, catalog, prices)
+
+    printing_names = {p["printingId"]: p["name"] for p in load_printings(token)}
+    conditions = skus.load_conditions(api, CACHE_DIR, POKEMON_CATEGORY_ID)
+    condition_names = {c["conditionId"]: c["name"] for c in conditions}
+    PRICES_DIR.mkdir(parents=True, exist_ok=True)
+    out_path = PRICES_DIR / f"{OUTPUT_PREFIX}_conditions_{date.today()}.csv"
+    cols = ["set", "productId", "name", "number", "printing", "condition", "skuId",
+            *skus.PRICE_FIELDS]
+    with out_path.open("w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore")
+        w.writeheader()
+        for r in rows:
+            w.writerow({**r, "printing": printing_names.get(r["printingId"], r["printingId"]),
+                        "condition": condition_names.get(r["conditionId"], r["conditionId"])})
+    print(f"Wrote {len(rows)} condition prices to {out_path.name} in {time.time() - started:.0f} seconds")
+
+    if DATABASE_URL:
+        import db_load
+        db_started = time.time()
+        n, skipped = db_load.load_skus(DATABASE_URL, date.today(), rows, conditions)
+        print(f"Loaded {n} condition prices in {time.time() - db_started:.0f} seconds"
+              + (f" ({skipped} skipped: unknown printing, condition or card)" if skipped else ""))
+    return rows
+
+
 def fetch_set(token, group):
     return get_products(token, group), get_prices(token, group["groupId"])
 
@@ -651,6 +705,15 @@ def main():
     started = time.time()
     token = get_token()
     groups = find_groups(token)
+
+    if "--sku-catalog" in sys.argv:
+        # One-time (resumable) job: fetch the SKU list for every card that doesn't have one yet
+        import skus
+        ids = [p["productId"] for g in groups for p in get_products(token, g["group"])]
+        _, got, left = skus.update_catalog(lambda path: api_get(token, path), CACHE_DIR, ids,
+                                           workers=MAX_WORKERS)
+        print(f"SKU catalog: fetched {got} cards, {left} still missing")
+        return
     print(f"Downloading {len(groups)} sets...")
 
     # Fetch several sets at once; results come back in the same order as `groups`
@@ -688,7 +751,8 @@ def main():
     for r in rows:
         del r["_rank"]
 
-    out_path = BASE_DIR / f"{OUTPUT_PREFIX}_prices_{date.today()}.csv"
+    PRICES_DIR.mkdir(parents=True, exist_ok=True)
+    out_path = PRICES_DIR / f"{OUTPUT_PREFIX}_prices_{date.today()}.csv"
     with out_path.open("w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()) if rows else ["generation"])
         writer.writeheader()
@@ -710,13 +774,19 @@ def main():
         print(f"Loaded {sets_n} sets, {cards_n} cards and {prices_n} prices "
               f"in {time.time() - db_started:.0f} seconds")
 
+    if INCLUDE_CONDITION_PRICES:
+        try:
+            condition_step(token, groups, fetched)
+        except Exception as e:  # the product-level prices are already saved
+            print(f"Condition prices failed ({type(e).__name__}: {e}) – the rest of the run continues")
+
     if WORKBOOK_PATH:
         import collection  # prices your own cards from the checklist workbook
         products = {g["groupId"]: prods for g, (prods, _) in zip(groups, fetched)}
         price_rows = [pr for _, prices in fetched for pr in prices]
         try:
             collection.run(WORKBOOK_PATH, groups, products, price_rows, date.today(),
-                           DATABASE_URL or None)
+                           DATABASE_URL or None, dupes_path=DUPES_WORKBOOK_PATH or None)
         except Exception as e:
             sys.exit(f"Collection step failed (the prices were still saved): {type(e).__name__}: {e}")
 

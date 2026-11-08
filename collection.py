@@ -42,8 +42,10 @@ import tcg_set_prices as tsp
 BASE_DIR = tsp.BASE_DIR
 MAPPING_FILE = BASE_DIR / "set_mapping.csv"
 OVERRIDES_FILE = BASE_DIR / "match_overrides.csv"
-REPORT_FILE = BASE_DIR / "Collection Prices.xlsx"
-MATCHES_FILE = BASE_DIR / "collection_matches.csv"
+REPORT_FILE = tsp.REPORTS_DIR / "Collection Prices.xlsx"
+MATCHES_FILE = tsp.REPORTS_DIR / "collection_matches.csv"
+DUPES_MATCHES_FILE = tsp.REPORTS_DIR / "duplicates_matches.csv"
+DUPES_ORPHANS_FILE = tsp.REPORTS_DIR / "duplicates_without_unique.csv"
 
 # Sheets in the checklist that use the card-list layout but aren't sets
 SKIP_SHEETS = {"Card Search"}
@@ -545,7 +547,7 @@ def _best(card, variant, cname, cnum, ctx, pool, tcg, shadowless):
 
 
 def _latest_price_csv():
-    files = [f for f in glob.glob(str(BASE_DIR / "*_prices_*.csv"))]
+    files = [f for f in glob.glob(str(tsp.PRICES_DIR / "*_prices_*.csv"))]
     return max(files, key=os.path.getmtime) if files else None
 
 
@@ -811,7 +813,8 @@ def write_report(path, matches, tab_order, variants_by_tab, tcg, price_date, wor
 # ---- Main entry point ------------------------------------------------------------
 
 
-def run(workbook_path, found_groups, products_by_group, price_rows, price_date, database_url=None):
+def run(workbook_path, found_groups, products_by_group, price_rows, price_date, database_url=None,
+        dupes_path=None):
     started = time.time()
     workbook_path = Path(workbook_path)
     if not workbook_path.exists():
@@ -834,6 +837,7 @@ def run(workbook_path, found_groups, products_by_group, price_rows, price_date, 
         gens = [tcg.groups[g]["generation"] for g in gids]
         tab_generation[tab] = gens[0] if gens else 0
 
+    tsp.REPORTS_DIR.mkdir(parents=True, exist_ok=True)
     write_matches_csv(matches, MATCHES_FILE, tcg)
     report = write_report(REPORT_FILE, matches, tab_order, variants_by_tab, tcg, price_date,
                           workbook_path, tab_generation)
@@ -844,15 +848,65 @@ def run(workbook_path, found_groups, products_by_group, price_rows, price_date, 
     print(f"Collection: {len(cards)} checklist cards in {len(tab_order)} tabs; "
           f"{sum(m.quantity for m in owned)} owned")
     print("  Owned card matches: " + ", ".join(f"{k} {v}" for k, v in conf.most_common()))
-    print(f"  Collection value: ${value:,.2f}  →  {Path(report).name}")
+    print(f"  Collection value: ${value:,.2f} – {Path(report).name}")
 
     if database_url:
         import collection_db
         collection_db.sync(database_url, cards, matches, price_date or date.today(), version,
                            value, conf)
         print("  Collection loaded into the database")
+    if dupes_path:
+        try:
+            run_dupes(dupes_path, tcg, mapping, overrides, matches, price_date, database_url)
+        except Exception as e:  # the main collection is already saved
+            print(f"Duplicates: step failed ({type(e).__name__}: {e}) – the unique collection was still saved")
     print(f"Collection: done in {time.time() - started:.0f} seconds")
     return report
+
+
+def _ownership_keys(m):
+    """What identifies a card for the unique-vs-duplicates comparison."""
+    keys = {("checklist", m.card.key, m.variant)}
+    if m.product and m.confidence in CONFIDENT:
+        keys.add(("product", m.product["productId"], m.printing or ""))
+    return keys
+
+
+def find_orphans(dupe_matches, unique_matches):
+    """Duplicates (quantity > 0) with no unique-collection record of that card and variant."""
+    have = set()
+    for m in unique_matches:
+        if m.quantity:
+            have |= _ownership_keys(m)
+    return [m for m in dupe_matches if m.quantity and not (_ownership_keys(m) & have)]
+
+
+def run_dupes(dupes_path, tcg, mapping, overrides, unique_matches, price_date, database_url):
+    """Read the duplicates checklist, value it separately and list cards missing from the unique one."""
+    dupes_path = Path(dupes_path)
+    if not dupes_path.exists():
+        print(f"Duplicates: workbook not found: {dupes_path}")
+        return
+    print(f"Duplicates: reading {dupes_path.name}...")
+    cards, tab_order, _, version = read_checklist(dupes_path)
+    dmapping = load_mapping(tcg, tab_order)
+    matches = match_cards(cards, tcg, dmapping, overrides)
+    tsp.REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+    write_matches_csv(matches, DUPES_MATCHES_FILE, tcg)
+    owned = [m for m in matches if m.quantity]
+    value = sum(_value(m) for m in owned if m.confidence in CONFIDENT)
+    orphans = find_orphans(matches, unique_matches)
+    write_matches_csv(orphans, DUPES_ORPHANS_FILE, tcg)
+    print(f"Duplicates: {len(cards)} checklist cards in {len(tab_order)} tabs; "
+          f"{sum(m.quantity for m in owned)} duplicate copies")
+    print("  Duplicate card matches: " + ", ".join(
+        f"{k} {v}" for k, v in Counter(m.confidence for m in owned).most_common()))
+    print(f"  Duplicates value: ${value:,.2f} – {DUPES_MATCHES_FILE.name}")
+    print(f"  Duplicates with no unique-collection record: {len(orphans)} – {DUPES_ORPHANS_FILE.name}")
+    if database_url:
+        import collection_db
+        collection_db.sync_dupes(database_url, cards, matches, price_date or date.today(), version, value)
+        print("  Duplicates loaded into the database")
 
 
 def main():
@@ -862,7 +916,11 @@ def main():
     if not wb_path:
         sys.exit("Set workbookPath in .env (or pass the workbook path as an argument).")
     groups, products, price_rows, price_date = load_cached_tcg()
-    run(wb_path, groups, products, price_rows, price_date, tsp.DATABASE_URL or None)
+    dupes_path = os.environ.get("TCG_DUPES_WORKBOOK_PATH") or tsp.CONFIG.get("dupesWorkbookPath", "")
+    if len(sys.argv) > 2:
+        dupes_path = sys.argv[2]
+    run(wb_path, groups, products, price_rows, price_date, tsp.DATABASE_URL or None,
+        dupes_path=dupes_path or None)
 
 
 if __name__ == "__main__":

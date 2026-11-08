@@ -222,3 +222,57 @@ def load(database_url, price_date, groups, fetched, printings):
             except Exception:
                 pass  # connection itself is gone – the run stays 'running'
             raise
+
+
+# ---- Condition (SKU) prices ----------------------------------------------------
+
+
+SKU_PRICE_COLUMNS = ("market_price", "low_price", "lowest_listing_price", "lowest_shipping",
+                     "direct_low_price")
+
+
+def load_skus(database_url, price_date, rows, conditions):
+    """Load one day's condition prices (see sku_schema.sql). `rows` come from skus.build_rows.
+    One transaction; re-running the same day replaces that day. Returns (sku_price_rows, skipped)."""
+    with psycopg.connect(database_url, autocommit=True) as conn:
+        with conn.transaction(), conn.cursor() as cur:
+            for c in conditions:
+                cur.execute(
+                    f"""insert into {SCHEMA}.conditions (condition_id, name, abbreviation, display_order)
+                        values (%s, %s, %s, %s)
+                        on conflict (condition_id) do update set name = excluded.name,
+                            abbreviation = excluded.abbreviation, display_order = excluded.display_order""",
+                    (c["conditionId"], c["name"], c.get("abbreviation"), c.get("displayOrder")),
+                )
+            cur.execute(f"select printing_id from {SCHEMA}.printings")
+            printing_ids = {r[0] for r in cur.fetchall()}
+            cur.execute(f"select condition_id from {SCHEMA}.conditions")
+            condition_ids = {r[0] for r in cur.fetchall()}
+            cur.execute(f"select product_id from {SCHEMA}.cards")
+            product_ids = {r[0] for r in cur.fetchall()}
+
+            good = [r for r in rows if r["printingId"] in printing_ids
+                    and r["conditionId"] in condition_ids and r["productId"] in product_ids]
+            skipped = len(rows) - len(good)
+
+            cur.execute("create temp table skus_in (like %s.skus) on commit drop" % SCHEMA)
+            with cur.copy("copy skus_in (sku_id, product_id, printing_id, condition_id, language_id) "
+                          "from stdin") as copy:
+                for r in good:
+                    copy.write_row((r["skuId"], r["productId"], r["printingId"], r["conditionId"],
+                                    r.get("languageId") or 1))
+            cur.execute(f"insert into {SCHEMA}.skus select * from skus_in on conflict (sku_id) do nothing")
+
+            cur.execute(f"delete from {SCHEMA}.sku_prices where price_date = %s", (price_date,))
+            with cur.copy(f"copy {SCHEMA}.sku_prices (sku_id, price_date, {', '.join(SKU_PRICE_COLUMNS)}) "
+                          f"from stdin") as copy:
+                for r in good:
+                    copy.write_row((r["skuId"], price_date, r["marketPrice"], r["lowPrice"],
+                                    r["lowestListingPrice"], r["lowestShipping"], r["directLowPrice"]))
+            cur.execute(
+                f"""update {SCHEMA}.import_runs set sku_price_rows = %s
+                    where run_id = (select max(run_id) from {SCHEMA}.import_runs
+                                    where price_date = %s and status = 'succeeded')""",
+                (len(good), price_date),
+            )
+    return len(good), skipped

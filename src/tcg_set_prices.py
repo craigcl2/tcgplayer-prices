@@ -264,15 +264,16 @@ REQUEST_DELAY = 0.2            # seconds to pause between API calls (per worker)
 MAX_WORKERS = 4                # sets fetched in parallel
 REFRESH_CATALOG = False        # True = re-download card lists instead of using the local cache
 POKEMON_CATEGORY_ID = 3        # TCGplayer category ID for Pokémon (English)
+INCLUDE_SEALED_PRODUCTS = True    # also keep prices for sealed products (booster boxes, packs, decks ...)
 INCLUDE_CONDITION_PRICES = True   # also download per-condition prices (Near Mint ... Damaged) per card
 SKU_CATALOG_MAX_PER_RUN = 3000    # new cards whose SKU list is fetched per daily run
                                   # (python tcg_set_prices.py --sku-catalog does all missing cards at once)
 
 API = "https://api.tcgplayer.com"
 VERSION = "v1.39.0"
-# Save files next to the script; in a notebook cell (no __file__), use the current folder
+# Project root = the folder above src/ (holds .env, data/, caches); in a notebook cell (no __file__), use the current folder
 try:
-    BASE_DIR = Path(__file__).resolve().parent
+    BASE_DIR = Path(__file__).resolve().parent.parent
 except NameError:
     BASE_DIR = Path.cwd()
 # Generated files go under data/ (created automatically; the folder is git-ignored)
@@ -658,6 +659,72 @@ def condition_step(token, groups, fetched, catalog_limit=SKU_CATALOG_MAX_PER_RUN
     return rows
 
 
+def get_sealed_products(token, group):
+    """A set's sealed products (booster boxes, packs, decks ...), cached like the card list."""
+    group_id = group["groupId"]
+    cache = CACHE_DIR / f"sealed_{group_id}.json"
+    if cache_is_fresh(cache, group):
+        return json.loads(cache.read_text())
+    items = api_get_all(token, "catalog/products", {
+        "groupId": group_id,
+        "productTypes": "Sealed Products",
+        "getExtendedFields": "true",
+    })
+    CACHE_DIR.mkdir(exist_ok=True)
+    cache.write_text(json.dumps(items))
+    return items
+
+
+def sealed_step(token, groups, fetched):
+    """Sealed products and their prices. The prices are already in `fetched` (TCGplayer sends them
+    with the cards'); only the product lists need extra calls, which are cached. Writes
+    <prefix>_sealed_<date>.csv and loads the database. Problems here are reported but don't stop
+    the rest of the run."""
+    started = time.time()
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+        sealed = list(pool.map(lambda g: get_sealed_products(token, g["group"]), groups))
+
+    rows = []
+    for g, items, (_cards, prices) in zip(groups, sealed, fetched):
+        by_id = {p["productId"]: p for p in items}
+        for pr in prices:
+            p = by_id.get(pr["productId"])
+            if not p:
+                continue
+            rows.append({
+                "_rank": g["rank"], "generation": g["generation"], "set": g["name"],
+                "productId": p["productId"], "name": p["name"],
+                "printing": pr.get("subTypeName") or "",
+                "marketPrice": pr.get("marketPrice"), "lowPrice": pr.get("lowPrice"),
+                "midPrice": pr.get("midPrice"), "highPrice": pr.get("highPrice"),
+                "directLowPrice": pr.get("directLowPrice"), "url": p.get("url", ""),
+            })
+    rows.sort(key=lambda r: (r["_rank"], r["name"].lower(), r["printing"]))
+    for r in rows:
+        del r["_rank"]
+
+    PRICES_DIR.mkdir(parents=True, exist_ok=True)
+    out_path = PRICES_DIR / f"{OUTPUT_PREFIX}_sealed_{date.today()}.csv"
+    cols = ["generation", "set", "productId", "name", "printing", "marketPrice", "lowPrice",
+            "midPrice", "highPrice", "directLowPrice", "url"]
+    with out_path.open("w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=cols)
+        w.writeheader()
+        w.writerows(rows)
+    products = sum(len(items) for items in sealed)
+    priced = sum(1 for r in rows if r["marketPrice"] is not None)
+    print(f"Sealed products: {products} products, {len(rows)} price rows ({priced} with a market price) "
+          f"to {out_path.name} in {time.time() - started:.0f} seconds")
+
+    if DATABASE_URL:
+        import db_load
+        db_started = time.time()
+        n, price_rows, skipped = db_load.load_sealed(DATABASE_URL, date.today(), groups, sealed, fetched)
+        print(f"Loaded {n} sealed products and {price_rows} sealed prices in {time.time() - db_started:.0f} seconds"
+              + (f" ({skipped} duplicate price rows ignored)" if skipped else ""))
+    return rows
+
+
 def fetch_set(token, group):
     return get_products(token, group), get_prices(token, group["groupId"])
 
@@ -773,6 +840,14 @@ def main():
             sys.exit(f"Database load failed (the CSV was still saved): {type(e).__name__}: {e}")
         print(f"Loaded {sets_n} sets, {cards_n} cards and {prices_n} prices "
               f"in {time.time() - db_started:.0f} seconds")
+
+    if INCLUDE_SEALED_PRODUCTS:
+        try:
+            sealed_step(token, groups, fetched)
+        except BaseException as e:  # api_get exits on a failed request; the card prices are already saved
+            if isinstance(e, KeyboardInterrupt):
+                raise
+            print(f"Sealed products failed ({type(e).__name__}: {e}) – the rest of the run continues")
 
     if INCLUDE_CONDITION_PRICES:
         try:

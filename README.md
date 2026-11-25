@@ -14,11 +14,11 @@ Downloads current TCGplayer market prices for every card in Pokémon TCG Generat
 
 ## Usage
 
-**From VS Code:** open `tcg_set_prices.py` and click **▶ Run**.
+**From VS Code:** open `src/tcg_set_prices.py` and click **▶ Run**.
 
 **From a notebook:** in a cell in the same folder, run:
 ```python
-%run tcg_set_prices.py
+%run src/tcg_set_prices.py
 ```
 
 Output is written to `data/prices/gen1-10_prices_<date>.csv`. The `data/` folder is created automatically and is git-ignored:
@@ -27,7 +27,7 @@ Output is written to `data/prices/gen1-10_prices_<date>.csv`. The `data/` folder
 |---|---|
 | `data/prices/` | the daily prices CSVs |
 | `data/checklist/` | your checklist workbooks (`PokemonTCG_v*.xlsm` and `PokemonTCG_Dupes_v*.xlsm`, current and future versions) |
-| `data/reports/` | `Collection Prices.xlsx`, `collection_matches.csv`, `duplicates_matches.csv` and `duplicates_without_unique.csv` |
+| `data/reports/` | `Collection Prices.xlsx`, `collection_matches.csv` and `duplicates_matches.csv` |
 
 `.tcg_cache/`, `.tcg_token.json` and `run_log.txt` stay in the project folder.
 
@@ -61,7 +61,11 @@ Besides the product-level prices, each run downloads a price for every card in e
 - `tcgplayer.current_sku_prices` – the latest day's condition prices with set, card, printing and condition in one view
 - `tcgplayer.sku_prices` – the history, one row per SKU per day
 
-**One-time setup:** TCGplayer lists each card's SKUs one card at a time, so build the SKU list once with `python tcg_set_prices.py --sku-catalog` (about 30,000 calls, roughly 1.5–2 hours; safe to stop and restart). Until it finishes, daily runs add up to 3,000 cards each, and only cards with a known SKU list get condition prices. Turn the feature off with `INCLUDE_CONDITION_PRICES = False` at the top of `tcg_set_prices.py`.
+**One-time setup:** TCGplayer lists each card's SKUs one card at a time, so build the SKU list once with `python src/tcg_set_prices.py --sku-catalog` (about 30,000 calls, roughly 1.5–2 hours; safe to stop and restart). Until it finishes, daily runs add up to 3,000 cards each, and only cards with a known SKU list get condition prices. Turn the feature off with `INCLUDE_CONDITION_PRICES = False` at the top of `tcg_set_prices.py`.
+
+## Sealed products
+
+Booster boxes, packs, theme decks, tins and similar are saved too, apart from the cards. Each run writes `data/prices/gen1-10_sealed_<date>.csv` and, with a database, loads `tcgplayer.sealed_products` and `tcgplayer.sealed_prices` (run `sealed_schema.sql` once first; it's safe to repeat). Start with the view `tcgplayer.current_sealed_prices`, which shows the latest day's prices with the set spelled out. Earlier history (back to 2024-02-08) comes from TCGCSV's archive with `python backfill_sealed.py` (safe to stop and restart; `--dry-run` counts without writing). To track sealed products you own, put a quantity per product in `collection.sealed_holdings` (the view `collection.owned_sealed` values them at the latest price). Turn it off with `INCLUDE_SEALED_PRODUCTS = False` at the top of `tcg_set_prices.py`.
 
 ## Your collection (optional)
 
@@ -77,9 +81,9 @@ The workbook is only read, never changed – so it keeps working with the checkl
 - writes `data/reports/collection_matches.csv` – the full match table, one row per card × variant
 - if `databaseUrl` is set, loads the `collection` schema (run `collection_schema.sql` once first): `checklist_cards`, `card_matches`, `holdings`, `holdings_history` (every change, by day) and `valuations` (daily totals), plus the `owned_cards` view
 
-**Duplicates (optional):** if you keep a second checklist for extra copies, add its location as `dupesWorkbookPath` in `.env`. It's read the same way and valued separately: the run prints the duplicates' value, writes `data/reports/duplicates_matches.csv`, and lists duplicates with no record of that card in your unique checklist in `data/reports/duplicates_without_unique.csv`. With a database, it loads the `dupe_*` tables in the `collection` schema (re-run `collection_schema.sql` once to create them), including `dupe_valuations` and the views `duplicate_cards` and `duplicates_without_unique`.
+**Duplicates (optional):** if you keep a second checklist for extra copies, add its location as `dupesWorkbookPath` in `.env`. It's read the same way and valued separately: the run prints the duplicates' value, writes `data/reports/duplicates_matches.csv`, and prints how many duplicates have no record of that card in your unique checklist (the list itself comes from the database, below). With a database, it loads the `dupe_*` tables in the `collection` schema (re-run `collection_schema.sql` once to create them), including `dupe_valuations` and the view `duplicate_cards` and the function `duplicates_without_unique()` (run it ad hoc with `select * from collection.duplicates_without_unique();`).
 
-To redo just this step – for example after editing the files below – run `python collection.py`. It uses the TCGplayer data cached by the last download and the newest CSV in `data/prices/`, so nothing is downloaded.
+To redo just this step – for example after editing the files below – run `python src/collection.py`. It uses the TCGplayer data cached by the last download and the newest CSV in `data/prices/`, so nothing is downloaded.
 
 **Match confidence.** Each match is rated *high* (number and name agree), *medium*, *low* (best guess), *approximate* (only the regular card from the card's own set was found – e.g. a stamped or store-exclusive version) or *unmatched*. The headline value counts high, medium and manual matches only; low and approximate ones are shown separately in grey.
 

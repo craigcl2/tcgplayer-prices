@@ -33,9 +33,11 @@ create table if not exists skus (
     sku_id       bigint   primary key,      -- TCGplayer skuId
     product_id   bigint   not null references cards,
     printing_id  smallint not null references printings,
-    condition_id smallint not null references conditions,
-    language_id  smallint not null default 1    -- 1 = English (the only language for Pokémon)
+    condition_id smallint not null references conditions
 );
+
+-- Earlier versions had a language_id column (always 1 = English, no lookup table); it was dropped
+alter table skus drop column if exists language_id;
 
 create index if not exists skus_product_idx on skus (product_id, printing_id, condition_id);
 

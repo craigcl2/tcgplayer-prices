@@ -45,7 +45,6 @@ OVERRIDES_FILE = BASE_DIR / "match_overrides.csv"
 REPORT_FILE = tsp.REPORTS_DIR / "Collection Prices.xlsx"
 MATCHES_FILE = tsp.REPORTS_DIR / "collection_matches.csv"
 DUPES_MATCHES_FILE = tsp.REPORTS_DIR / "duplicates_matches.csv"
-DUPES_ORPHANS_FILE = tsp.REPORTS_DIR / "duplicates_without_unique.csv"
 
 # Sheets in the checklist that use the card-list layout but aren't sets
 SKIP_SHEETS = {"Card Search"}
@@ -896,13 +895,13 @@ def run_dupes(dupes_path, tcg, mapping, overrides, unique_matches, price_date, d
     owned = [m for m in matches if m.quantity]
     value = sum(_value(m) for m in owned if m.confidence in CONFIDENT)
     orphans = find_orphans(matches, unique_matches)
-    write_matches_csv(orphans, DUPES_ORPHANS_FILE, tcg)
     print(f"Duplicates: {len(cards)} checklist cards in {len(tab_order)} tabs; "
           f"{sum(m.quantity for m in owned)} duplicate copies")
     print("  Duplicate card matches: " + ", ".join(
         f"{k} {v}" for k, v in Counter(m.confidence for m in owned).most_common()))
     print(f"  Duplicates value: ${value:,.2f} – {DUPES_MATCHES_FILE.name}")
-    print(f"  Duplicates with no unique-collection record: {len(orphans)} – {DUPES_ORPHANS_FILE.name}")
+    print(f"  Duplicates with no unique-collection record: {len(orphans)}"
+          + (" – see the list with: select * from collection.duplicates_without_unique();" if orphans else ""))
     if database_url:
         import collection_db
         collection_db.sync_dupes(database_url, cards, matches, price_date or date.today(), version, value)

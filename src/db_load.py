@@ -256,11 +256,10 @@ def load_skus(database_url, price_date, rows, conditions):
             skipped = len(rows) - len(good)
 
             cur.execute("create temp table skus_in (like %s.skus) on commit drop" % SCHEMA)
-            with cur.copy("copy skus_in (sku_id, product_id, printing_id, condition_id, language_id) "
+            with cur.copy("copy skus_in (sku_id, product_id, printing_id, condition_id) "
                           "from stdin") as copy:
                 for r in good:
-                    copy.write_row((r["skuId"], r["productId"], r["printingId"], r["conditionId"],
-                                    r.get("languageId") or 1))
+                    copy.write_row((r["skuId"], r["productId"], r["printingId"], r["conditionId"]))
             cur.execute(f"insert into {SCHEMA}.skus select * from skus_in on conflict (sku_id) do nothing")
 
             cur.execute(f"delete from {SCHEMA}.sku_prices where price_date = %s", (price_date,))
@@ -276,3 +275,79 @@ def load_skus(database_url, price_date, rows, conditions):
                 (len(good), price_date),
             )
     return len(good), skipped
+
+
+# ---- Sealed products ---------------------------------------------------------------
+
+
+SEALED_COLUMNS = ("product_id", "set_id", "name", "clean_name", "image_url", "url", "is_presale",
+                  "presale_release_date", "extended_data", "modified_on")
+
+
+def load_sealed(database_url, price_date, groups, sealed, fetched):
+    """Load sealed products and today's prices for them (see sealed_schema.sql).
+    `sealed` lines up with `groups`: the sealed-product list for each set. `fetched` is the same
+    (products, prices) list load() gets; its price lists include the sealed items.
+    One transaction; re-running the same day overwrites that day.
+    Returns (products, price_rows, skipped_prices)."""
+    with psycopg.connect(database_url, autocommit=True) as conn:
+        with conn.transaction(), conn.cursor() as cur:
+            cur.execute(f"select set_id from {SCHEMA}.sets")
+            set_ids = {r[0] for r in cur.fetchall()}
+
+            products, priced = {}, []
+            for g, items, (_cards, prices) in zip(groups, sealed, fetched):
+                if g["groupId"] not in set_ids:
+                    continue
+                ids = set()
+                for p in items:
+                    presale = p.get("presaleInfo") or {}
+                    products[p["productId"]] = (
+                        p["productId"], g["groupId"], p["name"], p.get("cleanName"), p.get("imageUrl"),
+                        p.get("url"), bool(presale.get("isPresale")), _date(presale.get("releasedOn")),
+                        json.dumps(p.get("extendedData") or []), _timestamp(p.get("modifiedOn")),
+                    )
+                    ids.add(p["productId"])
+                priced += [pr for pr in prices if pr["productId"] in ids]
+
+            cols = ", ".join(SEALED_COLUMNS)
+            cur.execute(f"create temp table sealed_in (like {SCHEMA}.sealed_products including defaults) "
+                        f"on commit drop")
+            with cur.copy(f"copy sealed_in ({cols}) from stdin") as copy:
+                for row in products.values():
+                    copy.write_row(row)
+            updates = ", ".join(f"{c} = excluded.{c}" for c in SEALED_COLUMNS[1:])
+            cur.execute(
+                f"""insert into {SCHEMA}.sealed_products ({cols}) select {cols} from sealed_in
+                    on conflict (product_id) do update set {updates}, updated_at = now()"""
+            )
+
+            printing_ids = _load_printings(cur, [], {pr.get("subTypeName") or "" for pr in priced})
+            rows = {}
+            for pr in priced:
+                pid = printing_ids[pr.get("subTypeName") or ""]
+                rows[(pr["productId"], pid)] = (
+                    pr["productId"], pid, price_date, *(pr.get(f) for f in PRICE_FIELDS)
+                )
+
+            cur.execute(f"create temp table sealed_prices_in (like {SCHEMA}.sealed_prices) on commit drop")
+            with cur.copy(
+                "copy sealed_prices_in (product_id, printing_id, price_date, market_price, low_price, "
+                "mid_price, high_price, direct_low_price) from stdin"
+            ) as copy:
+                for row in rows.values():
+                    copy.write_row(row)
+            cur.execute(
+                f"""insert into {SCHEMA}.sealed_prices select * from sealed_prices_in
+                    on conflict (product_id, printing_id, price_date) do update set
+                        market_price = excluded.market_price, low_price = excluded.low_price,
+                        mid_price = excluded.mid_price, high_price = excluded.high_price,
+                        direct_low_price = excluded.direct_low_price"""
+            )
+            cur.execute(
+                f"""update {SCHEMA}.import_runs set sealed_price_rows = %s
+                    where run_id = (select max(run_id) from {SCHEMA}.import_runs
+                                    where price_date = %s and status = 'succeeded')""",
+                (len(rows), price_date),
+            )
+    return len(products), len(rows), len(priced) - len(rows)

@@ -65,7 +65,7 @@ Besides the product-level prices, each run downloads a price for every card in e
 
 ## Sealed products
 
-Booster boxes, packs, theme decks, tins and similar are saved too, apart from the cards. Each run writes `data/prices/gen1-10_sealed_<date>.csv` and, with a database, loads `tcgplayer.sealed_products` and `tcgplayer.sealed_prices` (run `sealed_schema.sql` once first; it's safe to repeat). Start with the view `tcgplayer.current_sealed_prices`, which shows the latest day's prices with the set spelled out. Earlier history (back to 2024-02-08) comes from TCGCSV's archive with `python backfill_sealed.py` (safe to stop and restart; `--dry-run` counts without writing). To track sealed products you own, put a quantity per product in `collection.sealed_holdings` (the view `collection.owned_sealed` values them at the latest price). Turn it off with `INCLUDE_SEALED_PRODUCTS = False` at the top of `tcg_set_prices.py`.
+Booster boxes, packs, theme decks, tins and similar are saved too, apart from the cards. Each run writes `data/prices/gen1-10_sealed_<date>.csv` and, with a database, loads `tcgplayer.sealed_products` and `tcgplayer.sealed_prices` (run `sealed_schema.sql` once first; it's safe to repeat). Start with the view `tcgplayer.current_sealed_prices`, which shows the latest day's prices with the set spelled out. Earlier history (back to 2024-02-08) comes from TCGCSV's archive with `python src/backfill_sealed.py` (safe to stop and restart; `--dry-run` counts without writing). To track sealed products you own, put a quantity per product in `collection.sealed_holdings` (the view `collection.owned_sealed` values them at the latest price). Turn it off with `INCLUDE_SEALED_PRODUCTS = False` at the top of `tcg_set_prices.py`.
 
 ## Your collection (optional)
 

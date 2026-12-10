@@ -184,5 +184,5 @@ Duplicates with quantity > 0 and neither key present among the unique owned card
 - **Rarity heuristic** in §8 is a regex on free text – an `Unlimited` card whose detail says "Rare" but has both a Normal and Holofoil printing will pick Holofoil.
 - **Number-less cards** can only reach `medium` with a near-exact name and a clear margin; otherwise they're `low`.
 - **Fallback sets** give regular-card prices for promo or stamped versions, which can be far off; that's why `approximate` is excluded from totals.
-- The scoring thresholds (45 / 0.5 / 0.85 / 0.7 / margin 8) were tuned against a simulated catalogue (99.9% correct) and need re-checking against real data – see open item 1 in `CLAUDE.md`.
-- Printing names and the Poké Ball / Master Ball naming are assumptions to verify against real data (open item 2 in `CLAUDE.md`).
+- The scoring thresholds (45 / 0.5 / 0.85 / 0.7 / margin 8) were tuned against a simulated catalogue (99.9% correct) and need re-checking against real data.
+- Printing names and the Poké Ball / Master Ball naming are assumptions to verify against real data.

@@ -59,6 +59,7 @@ Useful starting points:
 
 Besides the product-level prices, each run downloads a price for every card in each condition (Near Mint, Lightly Played, Moderately Played, Heavily Played, Damaged): market, low, lowest listing, lowest shipping and direct low. Conditions with no price data that day are left out. They go to `data/prices/gen1-10_conditions_<date>.csv` and, with a database, to `tcgplayer.sku_prices` (run `sku_schema.sql` once first). Useful starting points:
 - `tcgplayer.current_sku_prices` – the latest day's condition prices with set, card, printing and condition in one view
+- `tcgplayer.current_sku_price_confidence` – the same day's prices rated High, Medium or Low, with the reasons (out of order, stale, volatile, sparse, wide gap) and a `capped_price` that never exceeds a better condition's. Filter by `product_id` where you can
 - `tcgplayer.sku_prices` – the history, one row per SKU per day
 
 **One-time setup:** TCGplayer lists each card's SKUs one card at a time, so build the SKU list once with `python src/tcg_set_prices.py --sku-catalog` (about 30,000 calls, roughly 1.5–2 hours; safe to stop and restart). Until it finishes, daily runs add up to 3,000 cards each, and only cards with a known SKU list get condition prices. Turn the feature off with `INCLUDE_CONDITION_PRICES = False` at the top of `tcg_set_prices.py`.

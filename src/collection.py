@@ -909,13 +909,13 @@ def run_dupes(dupes_path, tcg, mapping, overrides, unique_matches, price_date, d
 
 
 def main():
-    wb_path = os.environ.get("TCG_WORKBOOK_PATH") or tsp.CONFIG.get("workbookPath", "")
+    wb_path = tsp.WORKBOOK_PATH
     if len(sys.argv) > 1:
         wb_path = sys.argv[1]
     if not wb_path:
-        sys.exit("Set workbookPath in .env (or pass the workbook path as an argument).")
+        sys.exit("Put your checklist in data/checklist/, set workbookPath in .env, or pass its path.")
     groups, products, price_rows, price_date = load_cached_tcg()
-    dupes_path = os.environ.get("TCG_DUPES_WORKBOOK_PATH") or tsp.CONFIG.get("dupesWorkbookPath", "")
+    dupes_path = tsp.DUPES_WORKBOOK_PATH
     if len(sys.argv) > 2:
         dupes_path = sys.argv[2]
     run(wb_path, groups, products, price_rows, price_date, tsp.DATABASE_URL or None,

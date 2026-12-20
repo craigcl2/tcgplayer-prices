@@ -73,7 +73,7 @@ If you track your cards in MasterEmerald's Pokémon TCG checklist workbook (e.g.
 ```
 workbookPath = C:\Users\you\tcgplayer-prices\data\checklist\PokemonTCG_v11.2.xlsm
 ```
-Keeping the workbook in `data/checklist/` is suggested, but any location works.
+Keeping the workbook in `data/checklist/` is suggested, but any location works. Each run uses the highest version of `PokemonTCG_v*.xlsm` (and `PokemonTCG_Dupes_v*.xlsm`) in the folder of the configured path, or in `data/checklist/` if no path is set, so a new version needs no `.env` change.
 The workbook is only read, never changed – so it keeps working with the checklist's own macros and version upgrades. Each run then:
 
 - matches every card on every checklist tab to its TCGplayer product and printing (1st Edition, Shadowless, Unlimited, Reverse Holo, Poké Ball / Master Ball patterns, …)

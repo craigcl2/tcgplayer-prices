@@ -309,8 +309,31 @@ CONFIG = load_config(CONFIG_FILE)
 PUBLIC_KEY = os.environ.get("TCG_PUBLIC_KEY") or CONFIG.get("publicKey", "")
 PRIVATE_KEY = os.environ.get("TCG_PRIVATE_KEY") or CONFIG.get("privateKey", "")
 DATABASE_URL = os.environ.get("TCG_DATABASE_URL") or CONFIG.get("databaseUrl", "")
-WORKBOOK_PATH = os.environ.get("TCG_WORKBOOK_PATH") or CONFIG.get("workbookPath", "")
-DUPES_WORKBOOK_PATH = os.environ.get("TCG_DUPES_WORKBOOK_PATH") or CONFIG.get("dupesWorkbookPath", "")
+CHECKLIST_DIR = BASE_DIR / "data" / "checklist"
+
+
+def newest_workbook(configured, prefix, default_dir=CHECKLIST_DIR):
+    """The highest-versioned <prefix><version>.xlsm, so a new checklist version needs no .env edit.
+
+    Looks in the folder of the configured path, or default_dir if none is set. Returns the
+    configured path unchanged when that folder has no versioned workbook.
+    """
+    folder = Path(configured).parent if configured else Path(default_dir)
+    pattern = re.compile(re.escape(prefix) + r"(\d+(?:\.\d+)*)\.xlsm", re.IGNORECASE)
+    found = []
+    if folder.is_dir():
+        for path in folder.iterdir():
+            match = pattern.fullmatch(path.name)
+            if match and path.is_file():
+                found.append((tuple(int(n) for n in match.group(1).split(".")), str(path)))
+    return max(found)[1] if found else configured
+
+
+# The environment variables name an exact file and skip the newest-version search
+WORKBOOK_PATH = (os.environ.get("TCG_WORKBOOK_PATH")
+                 or newest_workbook(CONFIG.get("workbookPath", ""), "PokemonTCG_v"))
+DUPES_WORKBOOK_PATH = (os.environ.get("TCG_DUPES_WORKBOOK_PATH")
+                       or newest_workbook(CONFIG.get("dupesWorkbookPath", ""), "PokemonTCG_Dupes_v"))
 
 # ---- Auth -----------------------------------------------------------------
 

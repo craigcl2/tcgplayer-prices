@@ -92,6 +92,18 @@ To redo just this step – for example after editing the files below – run `py
 - `set_mapping.csv` – which TCGplayer set(s) each checklist tab corresponds to, and whether cards may fall back to their own set. Add a row when the checklist gains a new tab.
 - `match_overrides.csv` – per-card corrections. Fill in `checklist_tab`, `name` and `number` exactly as in the checklist, the `variant` column header (or leave it blank for all variants), and either a `tcgplayer_product_id` (from the TCGplayer URL or `All Cards`) or `none` if the card isn't on TCGplayer. `tcgplayer_printing` is optional.
 
+## Failure alerts (optional)
+
+[Healthchecks.io](https://healthchecks.io) can email you when a scheduled run fails or never happens.
+
+1. Create a check with a cron schedule that matches your task (for 5 AM daily, `0 5 * * *` in your time zone) and a grace time of about an hour.
+2. Add its ping URL to `.env`, and keep it private:
+   ```
+   healthcheckUrl = https://hc-ping.com/your-check-id
+   ```
+
+Each run pings the URL when everything succeeds, and `<url>/fail` when any step fails, including sealed or condition prices, which don't stop the run. If no ping arrives in time (laptop off, task didn't start, run hung), Healthchecks alerts you. The ping sends no card or price data.
+
 ## CSV columns
 
 | Column | Description |

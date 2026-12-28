@@ -309,6 +309,8 @@ CONFIG = load_config(CONFIG_FILE)
 PUBLIC_KEY = os.environ.get("TCG_PUBLIC_KEY") or CONFIG.get("publicKey", "")
 PRIVATE_KEY = os.environ.get("TCG_PRIVATE_KEY") or CONFIG.get("privateKey", "")
 DATABASE_URL = os.environ.get("TCG_DATABASE_URL") or CONFIG.get("databaseUrl", "")
+# Optional Healthchecks.io ping URL; the service emails you if a run fails or never checks in
+HEALTHCHECK_URL = os.environ.get("TCG_HEALTHCHECK_URL") or CONFIG.get("healthcheckUrl", "")
 CHECKLIST_DIR = BASE_DIR / "data" / "checklist"
 
 
@@ -635,7 +637,7 @@ def get_prices(token, group_id):
     return data.get("results") or []
 
 
-def condition_step(token, groups, fetched, catalog_limit=SKU_CATALOG_MAX_PER_RUN):
+def condition_step(token, groups, fetched, catalog_limit=SKU_CATALOG_MAX_PER_RUN, problems=None):
     """Condition prices for every card that has a price today. Writes <prefix>_conditions_<date>.csv
     and loads the database. Problems here are reported but don't stop the rest of the run."""
     import skus  # condition (SKU) prices
@@ -656,6 +658,8 @@ def condition_step(token, groups, fetched, catalog_limit=SKU_CATALOG_MAX_PER_RUN
     prices, failed = skus.fetch_prices(api, sku_ids, workers=MAX_WORKERS)
     if failed:
         print(f"  Warning: {failed} SKU price batches failed – today's condition prices are incomplete")
+        if problems is not None:
+            problems.append("condition prices incomplete")
     rows = skus.build_rows(info, catalog, prices)
 
     printing_names = {p["printingId"]: p["name"] for p in load_printings(token)}
@@ -792,6 +796,8 @@ def card_sort_key(row):
 
 
 def main():
+    """Run the daily download. Returns the steps that failed without stopping the run."""
+    problems = []
     started = time.time()
     token = get_token()
     groups = find_groups(token)
@@ -803,7 +809,7 @@ def main():
         _, got, left = skus.update_catalog(lambda path: api_get(token, path), CACHE_DIR, ids,
                                            workers=MAX_WORKERS)
         print(f"SKU catalog: fetched {got} cards, {left} still missing")
-        return
+        return problems
     print(f"Downloading {len(groups)} sets...")
 
     # Fetch several sets at once; results come back in the same order as `groups`
@@ -871,12 +877,14 @@ def main():
             if isinstance(e, KeyboardInterrupt):
                 raise
             print(f"Sealed products failed ({type(e).__name__}: {e}) – the rest of the run continues")
+            problems.append("sealed products")
 
     if INCLUDE_CONDITION_PRICES:
         try:
-            condition_step(token, groups, fetched)
+            condition_step(token, groups, fetched, problems=problems)
         except Exception as e:  # the product-level prices are already saved
             print(f"Condition prices failed ({type(e).__name__}: {e}) – the rest of the run continues")
+            problems.append("condition prices")
 
     if WORKBOOK_PATH:
         import collection  # prices your own cards from the checklist workbook
@@ -888,6 +896,33 @@ def main():
         except Exception as e:
             sys.exit(f"Collection step failed (the prices were still saved): {type(e).__name__}: {e}")
 
+    return problems
+
+
+def ping_healthcheck(ok):
+    """Tell Healthchecks.io how the run went. Sends no data, and never stops the run."""
+    if not HEALTHCHECK_URL:
+        return
+    url = HEALTHCHECK_URL.rstrip("/") + ("" if ok else "/fail")
+    try:
+        with urllib.request.urlopen(url, timeout=10):
+            pass
+    except Exception as e:  # the URL is private, so only the error type is printed
+        print(f"Healthcheck ping failed ({type(e).__name__})")
+
+
+def run():
+    """main() plus the healthcheck ping. The one-time --sku-catalog job doesn't ping."""
+    if "--sku-catalog" in sys.argv:
+        main()
+        return
+    try:
+        problems = main()
+    except BaseException:  # includes sys.exit from a failed request or database load
+        ping_healthcheck(False)
+        raise
+    ping_healthcheck(not problems)
+
 
 if __name__ == "__main__":
-    main()
+    run()
